@@ -5,7 +5,9 @@ Zero-interaction, idempotent installer for **Tryton** (`trytond` + `tryton-sao` 
 - **100% non-interactive** by default — no menus, no `apt` prompts, no `trytond-admin` password prompts.
 - **Defaults to Tryton `7.2`**, easily switchable to **`latest`** (currently `8.2.x`) or any series with one variable.
 - **PostgreSQL inside WSL by default** (auto-installed if missing) and ready for Windows clients (**pgAdmin**, **DBeaver**, **DataGrip**) on `localhost:5432`.
-- **Node.js LTS & Flutter stable** installed automatically in **both WSL and Windows** (with SHA-256 verification and automatic `PATH` configuration).
+- **Node.js LTS & Flutter stable** installed automatically in **both WSL and Windows** following the official guides:
+  - Node.js via **`nvm`** in WSL and **`winget` (`OpenJS.NodeJS.LTS`)** on Windows (with SHA-256 zip fallback).
+  - Flutter via the official manual SDK archive (`~/develop/flutter` in WSL, `%USERPROFILE%\develop\flutter` on Windows) + automatic VS Code **`Dart-Code.flutter`** extension if VS Code is installed.
 - Supports connecting to an **external or Windows-hosted PostgreSQL server** via `PG_HOST`.
 
 ---
@@ -96,7 +98,7 @@ When using the default local WSL PostgreSQL mode, WSL2 automatically forwards `l
 | `PG_PASSWORD` | *(auto-generated)* | PostgreSQL password (required if `PG_HOST` is set) |
 | `INSTALL_NODE` | `1` | Set to `0` (or `--no-node` / `-SkipNode`) to skip Node.js LTS |
 | `INSTALL_FLUTTER` | `1` | Set to `0` (or `--no-flutter` / `-SkipFlutter`) to skip Flutter SDK |
-| `FLUTTER_DIR` | `~/flutter` | Flutter SDK installation directory inside WSL |
+| `FLUTTER_DIR` | `~/develop/flutter` | Flutter SDK installation directory inside WSL |
 | `SKIP_APT` | `0` | Set to `1` to skip `apt-get` calls |
 | `DRY_RUN` | `0` | Set to `1` (or `--dry-run`) to validate without making changes |
 
@@ -139,4 +141,4 @@ wsl --unregister Ubuntu-Tryton-Test
 | `WSL_DISTRO` | *(existing default or `WSL_BASE_DISTRO`)* | Target WSL distro name; automatically installed if missing |
 | `WSL_USER` | *(Windows username or `tryton`)* | Non-root Linux user created when provisioning a brand-new distro |
 | `WINDOWS_NODE_DIR` | `%LOCALAPPDATA%\Programs\nodejs` | Node.js LTS install folder on Windows (added to User `PATH`) |
-| `WINDOWS_FLUTTER_DIR` | `%LOCALAPPDATA%\flutter` | Flutter SDK install folder on Windows (`bin` added to User `PATH`) |
+| `WINDOWS_FLUTTER_DIR` | `%USERPROFILE%\develop\flutter` | Flutter SDK install folder on Windows (`bin` added to User `PATH`) |

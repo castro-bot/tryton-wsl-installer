@@ -43,7 +43,8 @@ param(
     [string]$TrytonExtraModules = $env:TRYTON_EXTRA_MODULES,
     [string]$FlutterDir = $env:FLUTTER_DIR,
     [string]$WindowsNodeDir = $(if ($env:WINDOWS_NODE_DIR) { $env:WINDOWS_NODE_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\nodejs" }),
-    [string]$WindowsFlutterDir = $(if ($env:WINDOWS_FLUTTER_DIR) { $env:WINDOWS_FLUTTER_DIR } else { Join-Path $env:LOCALAPPDATA "flutter" }),
+    # Official docs.flutter.dev/install/manual recommended Windows directory: %USERPROFILE%\develop\flutter
+    [string]$WindowsFlutterDir = $(if ($env:WINDOWS_FLUTTER_DIR) { $env:WINDOWS_FLUTTER_DIR } else { Join-Path $env:USERPROFILE "develop\flutter" }),
     [string]$RepoUrl = "https://raw.githubusercontent.com/castro-bot/tryton-wsl-installer/main/install.sh",
     [string]$LocalScript = $env:LOCAL_INSTALL_SCRIPT,
     [switch]$SkipNode,
@@ -379,10 +380,16 @@ function Invoke-NativeQuiet([string]$Exe, [string[]]$Arguments) {
 function Install-WindowsNodeJs([bool]$IsDryRun) {
     $existingNode = Get-Command node.exe -ErrorAction SilentlyContinue
     if (-not $existingNode) {
-        $localNode = Join-Path $WindowsNodeDir "node.exe"
-        if (Test-Path -LiteralPath $localNode) {
-            Add-WindowsUserPath $WindowsNodeDir
-            $existingNode = Get-Command $localNode -ErrorAction SilentlyContinue
+        foreach ($candidateDir in @(
+            (Join-Path $env:ProgramFiles "nodejs"),
+            $WindowsNodeDir
+        )) {
+            $localNode = Join-Path $candidateDir "node.exe"
+            if (Test-Path -LiteralPath $localNode) {
+                Add-WindowsUserPath $candidateDir
+                $existingNode = Get-Command $localNode -ErrorAction SilentlyContinue
+                break
+            }
         }
     }
     if ($existingNode) {
@@ -391,6 +398,44 @@ function Install-WindowsNodeJs([bool]$IsDryRun) {
         return 0
     }
 
+    # Preferred official Windows method from nodejs.org/en/download: winget OpenJS.NodeJS.LTS
+    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($winget) {
+        if ($IsDryRun) {
+            Write-Info "[DRY-RUN] Would install Windows Node.js LTS via winget (OpenJS.NodeJS.LTS)."
+            return 0
+        }
+
+        Write-Info "Installing Node.js LTS on Windows via winget (OpenJS.NodeJS.LTS)..."
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $winget.Source install --id OpenJS.NodeJS.LTS --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
+            $wingetExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+
+        if ($wingetExit -eq 0) {
+            foreach ($candidateDir in @(
+                (Join-Path $env:ProgramFiles "nodejs"),
+                $WindowsNodeDir
+            )) {
+                $installedNode = Join-Path $candidateDir "node.exe"
+                if (Test-Path -LiteralPath $installedNode) {
+                    Add-WindowsUserPath $candidateDir
+                    $vNode = Invoke-NativeQuiet $installedNode @("-v")
+                    Write-Ok "Installed Node.js $($vNode.Text) on Windows via winget ($candidateDir)."
+                    return 0
+                }
+            }
+            Write-Ok "Installed OpenJS.NodeJS.LTS on Windows via winget."
+            return 0
+        }
+        Write-Warn "winget OpenJS.NodeJS.LTS returned exit code $wingetExit; falling back to official nodejs.org/dist archive..."
+    }
+
+    # Fallback: official nodejs.org/dist portable zip with SHA-256 verification
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
     Write-Info "Resolving latest Node.js LTS release for Windows ($arch)..."
@@ -511,6 +556,37 @@ function Ensure-WindowsGit([bool]$IsDryRun) {
     return $null
 }
 
+function Install-VsCodeFlutterExtension([bool]$IsDryRun) {
+    $codeCmd = Get-Command code.cmd -ErrorAction SilentlyContinue
+    if (-not $codeCmd) {
+        foreach ($candidate in @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Microsoft VS Code\bin\code.cmd"),
+            (Join-Path $env:ProgramFiles "Microsoft VS Code\bin\code.cmd")
+        )) {
+            if (Test-Path -LiteralPath $candidate) {
+                $codeCmd = Get-Command $candidate -ErrorAction SilentlyContinue
+                break
+            }
+        }
+    }
+    if (-not $codeCmd) {
+        return
+    }
+
+    if ($IsDryRun) {
+        Write-Info "[DRY-RUN] VS Code detected ($($codeCmd.Source)); would install extension 'Dart-Code.flutter'."
+        return
+    }
+
+    Write-Info "VS Code detected; installing official Flutter extension (Dart-Code.flutter)..."
+    $extRes = Invoke-NativeQuiet $codeCmd.Source @("--install-extension", "Dart-Code.flutter", "--force")
+    if ($extRes.ExitCode -eq 0) {
+        Write-Ok "Installed VS Code extension 'Dart-Code.flutter'."
+    } else {
+        Write-Warn "Could not install VS Code extension 'Dart-Code.flutter' automatically (exit code $($extRes.ExitCode))."
+    }
+}
+
 function Install-WindowsFlutter([bool]$IsDryRun) {
     $existingFlutter = Get-Command flutter.bat -ErrorAction SilentlyContinue
     if (-not $existingFlutter) {
@@ -522,6 +598,7 @@ function Install-WindowsFlutter([bool]$IsDryRun) {
     }
     if ($existingFlutter) {
         Write-Ok "Flutter SDK is already installed on Windows ($($existingFlutter.Source))."
+        Install-VsCodeFlutterExtension $IsDryRun
         return 0
     }
 
@@ -545,6 +622,7 @@ function Install-WindowsFlutter([bool]$IsDryRun) {
 
     if ($IsDryRun) {
         Write-Info "[DRY-RUN] Would install Windows Flutter $flutterVer from $flutterUrl into $WindowsFlutterDir and add bin to User PATH."
+        Install-VsCodeFlutterExtension $true
         return 0
     }
 
@@ -602,6 +680,7 @@ function Install-WindowsFlutter([bool]$IsDryRun) {
         }
 
         Write-Ok "Installed Flutter $flutterVer on Windows ($WindowsFlutterDir)."
+        Install-VsCodeFlutterExtension $false
         return 0
     } finally {
         if (Test-Path -LiteralPath $tmpZip)   { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }

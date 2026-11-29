@@ -36,9 +36,9 @@ PG_USER="${PG_USER:-tryton}"
 PG_DB="${PG_DB:-tryton}"
 PG_PASSWORD="${PG_PASSWORD:-}"
 
-INSTALL_NODE="${INSTALL_NODE:-1}"              # 1 = install latest Node.js LTS in WSL
-INSTALL_FLUTTER="${INSTALL_FLUTTER:-1}"        # 1 = install latest Flutter stable in WSL
-FLUTTER_DIR="${FLUTTER_DIR:-$HOME/flutter}"    # Flutter SDK directory in WSL
+INSTALL_NODE="${INSTALL_NODE:-1}"                     # 1 = install Node.js LTS via nvm in WSL
+INSTALL_FLUTTER="${INSTALL_FLUTTER:-1}"               # 1 = install latest Flutter stable in WSL
+FLUTTER_DIR="${FLUTTER_DIR:-$HOME/develop/flutter}"   # Official docs.flutter.dev/install/manual path
 
 SKIP_APT="${SKIP_APT:-0}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -85,7 +85,7 @@ Options:
   --pg-user <user>        PostgreSQL user (default: tryton)
   --pg-db <dbname>        PostgreSQL database name (default: tryton)
   --lang <code>           Optional Tryton language to load (e.g. es)
-  --flutter-dir <path>    Flutter SDK directory (default: ~/flutter)
+  --flutter-dir <path>    Flutter SDK directory (default: ~/develop/flutter)
   --no-node               Skip Node.js LTS installation
   --no-flutter            Skip Flutter SDK installation
   --skip-apt              Skip apt-get package installation
@@ -706,80 +706,60 @@ append_path_if_missing() {
 
 install_nodejs_wsl() {
     if [[ "$INSTALL_NODE" != "1" ]]; then
-        log_info "Skipping Node.js LTS installation in WSL (INSTALL_NODE=0)."
+        log_info "Skipping Node.js LTS (nvm) installation in WSL (INSTALL_NODE=0)."
         return
     fi
 
-    local arch
-    case "$(uname -m)" in
-        x86_64|amd64)  arch="x64" ;;
-        aarch64|arm64) arch="arm64" ;;
-        *)
-            log_warn "Unsupported CPU architecture '$(uname -m)' for Node.js binary tarball; skipping."
-            return
-            ;;
-    esac
-
-    log_info "Resolving latest Node.js LTS release from nodejs.org..."
-    local node_ver
-    node_ver="$(curl --proto '=https' --tlsv1.2 -fsSL https://nodejs.org/dist/index.json | python3 -c "import sys, json; lts=[x for x in json.load(sys.stdin) if x.get('lts')]; print(lts[0]['version'])")"
-    if [[ ! "$node_ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        log_error "Could not parse Node.js LTS version: '$node_ver'."
-        exit 1
+    export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+    local nvm_ver="v0.41.0"
+    local latest_nvm
+    latest_nvm="$(curl --proto '=https' --tlsv1.2 -fsSL https://api.github.com/repos/nvm-sh/nvm/releases/latest 2>/dev/null | python3 -c "import sys, json; print(json.load(sys.stdin).get('tag_name', ''))" 2>/dev/null || true)"
+    if [[ "$latest_nvm" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        nvm_ver="$latest_nvm"
     fi
-
-    local archive="node-${node_ver}-linux-${arch}.tar.xz"
-    local node_url="https://nodejs.org/dist/${node_ver}/${archive}"
-    local shasums_url="https://nodejs.org/dist/${node_ver}/SHASUMS256.txt"
-
-    if [[ -x /usr/local/bin/node ]] && [[ "$(/usr/local/bin/node -v 2>/dev/null || true)" == "$node_ver" ]]; then
-        log_ok "Node.js ${node_ver} is already installed in WSL."
-        return
-    fi
+    local nvm_url="https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_ver}/install.sh"
 
     if [[ "$DRY_RUN" == "1" ]]; then
-        curl --proto '=https' --tlsv1.2 -fsSI "$node_url" >/dev/null
-        log_ok "[DRY-RUN] Verified Node.js LTS ${node_ver} (${node_url}) is reachable."
+        curl --proto '=https' --tlsv1.2 -fsSI "$nvm_url" >/dev/null
+        log_ok "[DRY-RUN] Verified official nvm ${nvm_ver} installer (${nvm_url}) is reachable; would run 'nvm install --lts'."
         return
     fi
 
-    local tmp_tar tmp_sums expected_sha actual_sha
-    tmp_tar="$(mktemp /tmp/node-XXXXXX.tar.xz)"
-    tmp_sums="$(mktemp /tmp/node-shasums-XXXXXX.txt)"
-    TEMP_FILES+=("$tmp_tar" "$tmp_sums")
-
-    log_info "Downloading Node.js LTS ${node_ver} (${arch})..."
-    curl --proto '=https' --tlsv1.2 -fsSL "$node_url" -o "$tmp_tar"
-    curl --proto '=https' --tlsv1.2 -fsSL "$shasums_url" -o "$tmp_sums"
-
-    expected_sha="$(awk -v f="$archive" '$2 == f {print $1; exit}' "$tmp_sums")"
-    actual_sha="$(sha256sum "$tmp_tar" | awk '{print $1}')"
-    if [[ -z "$expected_sha" || "$actual_sha" != "$expected_sha" ]]; then
-        log_error "SHA-256 verification failed for ${archive} (expected ${expected_sha:-missing}, got ${actual_sha})."
-        exit 1
+    if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
+        log_info "Installing nvm ${nvm_ver} (official nodejs.org Linux method)..."
+        local tmp_nvm
+        tmp_nvm="$(mktemp /tmp/nvm-install-XXXXXX.sh)"
+        TEMP_FILES+=("$tmp_nvm")
+        curl --proto '=https' --tlsv1.2 -fsSL "$nvm_url" -o "$tmp_nvm"
+        touch "$HOME/.bashrc"
+        PROFILE="$HOME/.bashrc" bash "$tmp_nvm" >/dev/null
+        rm -f -- "$tmp_nvm"
+    else
+        log_info "nvm is already installed at ${NVM_DIR}."
     fi
 
-    if tar -tJf "$tmp_tar" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-        log_error "Refusing to extract Node.js archive with unsafe paths."
-        exit 1
+    # Ensure ~/.profile also loads nvm for login shells
+    touch "$HOME/.profile"
+    if ! grep -Fq 'NVM_DIR' "$HOME/.profile" 2>/dev/null; then
+        cat >> "$HOME/.profile" <<'EOF'
+
+# Added by tryton-wsl-installer (nvm)
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+EOF
     fi
 
-    local target_base="/usr/local/lib/nodejs"
-    local target_dir="${target_base}/node-${node_ver}-linux-${arch}"
-    $SUDO mkdir -p "$target_base"
-    $SUDO rm -rf "$target_dir"
-    $SUDO tar -xJf "$tmp_tar" -C "$target_base"
-    $SUDO ln -sfn "$target_dir" "${target_base}/current"
+    log_info "Installing latest Node.js LTS via nvm..."
+    # nvm.sh uses variables that may be unbound under `set -u`
+    set +u
+    # shellcheck source=/dev/null
+    . "$NVM_DIR/nvm.sh"
+    nvm install --lts
+    nvm alias default 'lts/*' >/dev/null
+    nvm use default >/dev/null
+    set -u
 
-    local bin
-    for bin in node npm npx corepack; do
-        if [[ -x "${target_base}/current/bin/${bin}" ]]; then
-            $SUDO ln -sfn "${target_base}/current/bin/${bin}" "/usr/local/bin/${bin}"
-        fi
-    done
-
-    export PATH="/usr/local/bin:$PATH"
-    log_ok "Installed Node.js $(/usr/local/bin/node -v) and npm $(/usr/local/bin/npm -v) in WSL."
+    log_ok "Installed Node.js $(node -v) and npm $(npm -v) via nvm in WSL."
 }
 
 install_flutter_wsl() {
