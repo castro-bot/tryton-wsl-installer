@@ -1,10 +1,11 @@
 # Tryton WSL Installer
 
-Zero-interaction, idempotent installer for **Tryton** (`trytond` + `tryton-sao` web client + PostgreSQL) on **Windows WSL (Ubuntu / Debian)**.
+Zero-interaction, idempotent installer for **Tryton** (`trytond` + `tryton-sao` web client + PostgreSQL) plus **Node.js (LTS)** and **Flutter (stable)** on **Windows + WSL (Ubuntu / Debian)**.
 
 - **100% non-interactive** by default — no menus, no `apt` prompts, no `trytond-admin` password prompts.
 - **Defaults to Tryton `7.2`**, easily switchable to **`latest`** (currently `8.2.x`) or any series with one variable.
 - **PostgreSQL inside WSL by default** (auto-installed if missing) and ready for Windows clients (**pgAdmin**, **DBeaver**, **DataGrip**) on `localhost:5432`.
+- **Node.js LTS & Flutter stable** installed automatically in **both WSL and Windows** (with SHA-256 verification and automatic `PATH` configuration).
 - Supports connecting to an **external or Windows-hosted PostgreSQL server** via `PG_HOST`.
 
 ---
@@ -93,6 +94,9 @@ When using the default local WSL PostgreSQL mode, WSL2 automatically forwards `l
 | `PG_USER` | `tryton` | PostgreSQL username (least-privilege role in local mode) |
 | `PG_DB` | `tryton` | PostgreSQL database name |
 | `PG_PASSWORD` | *(auto-generated)* | PostgreSQL password (required if `PG_HOST` is set) |
+| `INSTALL_NODE` | `1` | Set to `0` (or `--no-node` / `-SkipNode`) to skip Node.js LTS |
+| `INSTALL_FLUTTER` | `1` | Set to `0` (or `--no-flutter` / `-SkipFlutter`) to skip Flutter SDK |
+| `FLUTTER_DIR` | `~/flutter` | Flutter SDK installation directory inside WSL |
 | `SKIP_APT` | `0` | Set to `1` to skip `apt-get` calls |
 | `DRY_RUN` | `0` | Set to `1` (or `--dry-run`) to validate without making changes |
 
@@ -131,6 +135,8 @@ wsl --unregister Ubuntu-Tryton-Test
 
 | Variable | Default | Description |
 |---|---|---|
-| `WSL_BASE_DISTRO` | `Ubuntu-24.04` | Ubuntu/Debian image to install when the target distro does not exist yet (line 22 of `install-wsl.ps1`) |
+| `WSL_BASE_DISTRO` | `Ubuntu-24.04` | Ubuntu/Debian image to install when the target distro does not exist yet (line 25 of `install-wsl.ps1`) |
 | `WSL_DISTRO` | *(existing default or `WSL_BASE_DISTRO`)* | Target WSL distro name; automatically installed if missing |
 | `WSL_USER` | *(Windows username or `tryton`)* | Non-root Linux user created when provisioning a brand-new distro |
+| `WINDOWS_NODE_DIR` | `%LOCALAPPDATA%\Programs\nodejs` | Node.js LTS install folder on Windows (added to User `PATH`) |
+| `WINDOWS_FLUTTER_DIR` | `%LOCALAPPDATA%\flutter` | Flutter SDK install folder on Windows (`bin` added to User `PATH`) |

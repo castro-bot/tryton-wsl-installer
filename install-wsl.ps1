@@ -41,8 +41,13 @@ param(
     [string]$TrytonAdminPassword = $env:TRYTON_ADMIN_PASSWORD,
     [string]$TrytonLang = $env:TRYTON_LANG,
     [string]$TrytonExtraModules = $env:TRYTON_EXTRA_MODULES,
+    [string]$FlutterDir = $env:FLUTTER_DIR,
+    [string]$WindowsNodeDir = $(if ($env:WINDOWS_NODE_DIR) { $env:WINDOWS_NODE_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\nodejs" }),
+    [string]$WindowsFlutterDir = $(if ($env:WINDOWS_FLUTTER_DIR) { $env:WINDOWS_FLUTTER_DIR } else { Join-Path $env:LOCALAPPDATA "flutter" }),
     [string]$RepoUrl = "https://raw.githubusercontent.com/castro-bot/tryton-wsl-installer/main/install.sh",
     [string]$LocalScript = $env:LOCAL_INSTALL_SCRIPT,
+    [switch]$SkipNode,
+    [switch]$SkipFlutter,
     [switch]$SkipApt,
     [switch]$DryRun,
     [switch]$StartServer
@@ -290,8 +295,324 @@ function Resolve-LinuxUsername([string]$Requested) {
     return $candidate
 }
 
+function Add-WindowsUserPath([string]$Dir) {
+    $normalized = $Dir.TrimEnd('\')
+    $currentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $existing = @()
+    if ($currentUserPath) {
+        $existing = @($currentUserPath -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+    }
+    $alreadyInUser = $false
+    foreach ($entry in $existing) {
+        if ($entry.TrimEnd('\') -ieq $normalized) {
+            $alreadyInUser = $true
+            break
+        }
+    }
+    if (-not $alreadyInUser) {
+        $newPath = (@($existing) + @($normalized)) -join ';'
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    }
+
+    $sessionParts = @($env:PATH -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+    $alreadyInSession = $false
+    foreach ($entry in $sessionParts) {
+        if ($entry.TrimEnd('\') -ieq $normalized) {
+            $alreadyInSession = $true
+            break
+        }
+    }
+    if (-not $alreadyInSession) {
+        $env:PATH = "$normalized;$env:PATH"
+    }
+}
+
+function Expand-ZipSafe([string]$ZipPath, [string]$DestDir) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (-not (Test-Path -LiteralPath $DestDir)) {
+        New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    }
+    $destFull = [IO.Path]::GetFullPath($DestDir)
+    if (-not $destFull.EndsWith('\')) {
+        $destFull += '\'
+    }
+
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $targetPath = [IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))
+            if (-not $targetPath.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to extract zip entry outside destination directory: $($entry.FullName)"
+            }
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)) {
+                if (-not (Test-Path -LiteralPath $targetPath)) {
+                    New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
+                }
+            } else {
+                $parent = [IO.Path]::GetDirectoryName($targetPath)
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Invoke-NativeQuiet([string]$Exe, [string[]]$Arguments) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = (& $Exe @Arguments 2>&1)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    return [PSCustomObject]@{
+        ExitCode = $code
+        Text     = ((@($out) | ForEach-Object { "$_" }) -join "`n").Trim()
+    }
+}
+
+function Install-WindowsNodeJs([bool]$IsDryRun) {
+    $existingNode = Get-Command node.exe -ErrorAction SilentlyContinue
+    if (-not $existingNode) {
+        $localNode = Join-Path $WindowsNodeDir "node.exe"
+        if (Test-Path -LiteralPath $localNode) {
+            Add-WindowsUserPath $WindowsNodeDir
+            $existingNode = Get-Command $localNode -ErrorAction SilentlyContinue
+        }
+    }
+    if ($existingNode) {
+        $verRes = Invoke-NativeQuiet $existingNode.Source @("-v")
+        Write-Ok "Node.js $($verRes.Text) is already installed on Windows ($($existingNode.Source))."
+        return 0
+    }
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+    Write-Info "Resolving latest Node.js LTS release for Windows ($arch)..."
+
+    $index = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -Headers @{ "User-Agent" = "tryton-wsl-installer" }
+    $lts = @($index | Where-Object { $_.lts }) | Select-Object -First 1
+    if (-not $lts -or $lts.version -notmatch '^v\d+\.\d+\.\d+$') {
+        Write-Err "Could not resolve latest Node.js LTS version."
+        return 1
+    }
+
+    $nodeVer = $lts.version
+    $archiveName = "node-$nodeVer-win-$arch.zip"
+    $nodeUrl = "https://nodejs.org/dist/$nodeVer/$archiveName"
+    $shasumsUrl = "https://nodejs.org/dist/$nodeVer/SHASUMS256.txt"
+
+    if ($IsDryRun) {
+        Write-Info "[DRY-RUN] Would install Windows Node.js LTS $nodeVer from $nodeUrl into $WindowsNodeDir and add to User PATH."
+        return 0
+    }
+
+    $tmpZip = Join-Path $env:TEMP ("tryton-" + $archiveName)
+    $stageDir = Join-Path $env:TEMP ("tryton-node-stage-" + [guid]::NewGuid().ToString("N"))
+    try {
+        Write-Info "Downloading Windows Node.js LTS $nodeVer ($arch)..."
+        $prevProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            Invoke-WebRequest -Uri $nodeUrl -OutFile $tmpZip -UseBasicParsing
+            $shasumsText = Invoke-RestMethod -Uri $shasumsUrl -Headers @{ "User-Agent" = "tryton-wsl-installer" }
+        } finally {
+            $ProgressPreference = $prevProgress
+        }
+
+        $expectedSha = $null
+        foreach ($line in ($shasumsText -split "`r?`n")) {
+            if ($line -match ("^([0-9a-fA-F]{64})\s+" + [regex]::Escape($archiveName) + "$")) {
+                $expectedSha = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+        $actualSha = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not $expectedSha -or $actualSha -ne $expectedSha) {
+            Write-Err "SHA-256 verification failed for Windows $archiveName."
+            return 1
+        }
+
+        Write-Info "Extracting Node.js LTS $nodeVer to $WindowsNodeDir..."
+        Expand-ZipSafe $tmpZip $stageDir
+        $innerDir = Join-Path $stageDir ("node-$nodeVer-win-$arch")
+        if (-not (Test-Path -LiteralPath $innerDir)) {
+            Write-Err "Unexpected Node.js zip layout (missing $innerDir)."
+            return 1
+        }
+
+        $parentDir = Split-Path -Parent $WindowsNodeDir
+        if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+            New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+        }
+        if (Test-Path -LiteralPath $WindowsNodeDir) {
+            Remove-Item -LiteralPath $WindowsNodeDir -Recurse -Force
+        }
+        Move-Item -LiteralPath $innerDir -Destination $WindowsNodeDir
+
+        Add-WindowsUserPath $WindowsNodeDir
+        $vNode = Invoke-NativeQuiet (Join-Path $WindowsNodeDir "node.exe") @("-v")
+        $vNpm  = Invoke-NativeQuiet (Join-Path $WindowsNodeDir "npm.cmd") @("-v")
+        Write-Ok "Installed Node.js $($vNode.Text) and npm $($vNpm.Text) on Windows ($WindowsNodeDir)."
+        return 0
+    } finally {
+        if (Test-Path -LiteralPath $tmpZip)   { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Ensure-WindowsGit([bool]$IsDryRun) {
+    $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        return $gitCmd.Source
+    }
+    foreach ($candidate in @(
+        (Join-Path $env:ProgramFiles "Git\cmd\git.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Git\cmd\git.exe")
+    )) {
+        if (Test-Path -LiteralPath $candidate) {
+            Add-WindowsUserPath (Split-Path -Parent $candidate)
+            return $candidate
+        }
+    }
+
+    if ($IsDryRun) {
+        Write-Info "[DRY-RUN] Git for Windows not found; would attempt winget install Git.Git (required by Flutter on Windows)."
+        return $null
+    }
+
+    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($winget) {
+        Write-Info "Installing Git for Windows via winget (required by Flutter on Windows)..."
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $winget.Source install --id Git.Git --exact --silent --accept-package-agreements --accept-source-agreements | Out-Host
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        foreach ($candidate in @(
+            (Join-Path $env:ProgramFiles "Git\cmd\git.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Git\cmd\git.exe")
+        )) {
+            if (Test-Path -LiteralPath $candidate) {
+                Add-WindowsUserPath (Split-Path -Parent $candidate)
+                return $candidate
+            }
+        }
+    }
+
+    Write-Warn "Git for Windows was not found. Flutter on Windows requires Git (https://git-scm.com/download/win)."
+    return $null
+}
+
+function Install-WindowsFlutter([bool]$IsDryRun) {
+    $existingFlutter = Get-Command flutter.bat -ErrorAction SilentlyContinue
+    if (-not $existingFlutter) {
+        $localFlutter = Join-Path $WindowsFlutterDir "bin\flutter.bat"
+        if (Test-Path -LiteralPath $localFlutter) {
+            Add-WindowsUserPath (Join-Path $WindowsFlutterDir "bin")
+            $existingFlutter = Get-Command $localFlutter -ErrorAction SilentlyContinue
+        }
+    }
+    if ($existingFlutter) {
+        Write-Ok "Flutter SDK is already installed on Windows ($($existingFlutter.Source))."
+        return 0
+    }
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Write-Info "Resolving latest Flutter stable release for Windows..."
+    $manifest = Invoke-RestMethod -Uri "https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json" -Headers @{ "User-Agent" = "tryton-wsl-installer" }
+    $stableHash = $manifest.current_release.stable
+    $rel = @($manifest.releases | Where-Object { $_.hash -eq $stableHash }) | Select-Object -First 1
+    if (-not $rel -or -not $rel.archive) {
+        Write-Err "Could not resolve latest Flutter stable Windows release."
+        return 1
+    }
+
+    $flutterVer = $rel.version
+    $flutterUrl = "$($manifest.base_url)/$($rel.archive)"
+    $expectedSha = if ($rel.sha256) { $rel.sha256.ToLowerInvariant() } else { $null }
+    if ($flutterUrl -notmatch '^https://storage\.googleapis\.com/flutter_infra_release/') {
+        Write-Err "Unexpected Flutter download URL: $flutterUrl"
+        return 1
+    }
+
+    if ($IsDryRun) {
+        Write-Info "[DRY-RUN] Would install Windows Flutter $flutterVer from $flutterUrl into $WindowsFlutterDir and add bin to User PATH."
+        return 0
+    }
+
+    $gitExe = Ensure-WindowsGit $false
+
+    $tmpZip = Join-Path $env:TEMP ("tryton-flutter-$flutterVer.zip")
+    $stageDir = Join-Path $env:TEMP ("tryton-flutter-stage-" + [guid]::NewGuid().ToString("N"))
+    try {
+        Write-Info "Downloading Flutter $flutterVer for Windows (this may take a few minutes)..."
+        $prevProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            Invoke-WebRequest -Uri $flutterUrl -OutFile $tmpZip -UseBasicParsing
+        } finally {
+            $ProgressPreference = $prevProgress
+        }
+
+        if ($expectedSha) {
+            $actualSha = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+                Write-Err "SHA-256 verification failed for Windows Flutter $flutterVer archive."
+                return 1
+            }
+        }
+
+        Write-Info "Extracting Flutter $flutterVer to $WindowsFlutterDir..."
+        Expand-ZipSafe $tmpZip $stageDir
+        $innerDir = Join-Path $stageDir "flutter"
+        if (-not (Test-Path -LiteralPath $innerDir)) {
+            Write-Err "Unexpected Flutter zip layout (missing $innerDir)."
+            return 1
+        }
+
+        $parentDir = Split-Path -Parent $WindowsFlutterDir
+        if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+            New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+        }
+        if (Test-Path -LiteralPath $WindowsFlutterDir) {
+            Remove-Item -LiteralPath $WindowsFlutterDir -Recurse -Force
+        }
+        Move-Item -LiteralPath $innerDir -Destination $WindowsFlutterDir
+
+        $flutterBinDir = Join-Path $WindowsFlutterDir "bin"
+        Add-WindowsUserPath $flutterBinDir
+
+        if ($gitExe) {
+            $safeDirPath = $WindowsFlutterDir -replace '\\', '/'
+            [void](Invoke-NativeQuiet $gitExe @("config", "--global", "--add", "safe.directory", $safeDirPath))
+        }
+
+        $flutterBat = Join-Path $flutterBinDir "flutter.bat"
+        if ($gitExe -and (Test-Path -LiteralPath $flutterBat)) {
+            [void](Invoke-NativeQuiet $flutterBat @("--suppress-analytics", "config", "--no-analytics"))
+            [void](Invoke-NativeQuiet $flutterBat @("--suppress-analytics", "--version"))
+        }
+
+        Write-Ok "Installed Flutter $flutterVer on Windows ($WindowsFlutterDir)."
+        return 0
+    } finally {
+        if (Test-Path -LiteralPath $tmpZip)   { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Invoke-TrytonWslMain {
     $isDryRun = ($DryRun -or $env:DRY_RUN -eq "1")
+    $installNode = (-not $SkipNode -and $env:INSTALL_NODE -ne "0")
+    $installFlutter = (-not $SkipFlutter -and $env:INSTALL_FLUTTER -ne "0")
 
     # 1. Validate inputs before touching WSL
     if ($BaseDistro -notmatch '^[a-zA-Z0-9._-]+$') {
@@ -416,7 +737,9 @@ function Invoke-TrytonWslMain {
             } else {
                 Write-Info "[DRY-RUN] Would run: wsl.exe --install $imageToInstall --no-launch"
             }
-            Write-Info "[DRY-RUN] Would bootstrap Linux user '$(Resolve-LinuxUsername $LinuxUser)' and run install.sh."
+            Write-Info "[DRY-RUN] Would bootstrap Linux user '$(Resolve-LinuxUsername $LinuxUser)' and run install.sh (Tryton + Node.js + Flutter in WSL)."
+            if ($installNode)    { [void](Install-WindowsNodeJs $true) }
+            if ($installFlutter) { [void](Install-WindowsFlutter $true) }
             return 0
         }
 
@@ -494,6 +817,9 @@ EOF
     if ($TrytonAdminPassword) { $envArgs += "TRYTON_ADMIN_PASSWORD=$TrytonAdminPassword" }
     if ($TrytonLang)          { $envArgs += "TRYTON_LANG=$TrytonLang" }
     if ($TrytonExtraModules)  { $envArgs += "TRYTON_EXTRA_MODULES=$TrytonExtraModules" }
+    if ($FlutterDir)          { $envArgs += "FLUTTER_DIR=$FlutterDir" }
+    $envArgs += ("INSTALL_NODE=" + $(if ($installNode) { "1" } else { "0" }))
+    $envArgs += ("INSTALL_FLUTTER=" + $(if ($installFlutter) { "1" } else { "0" }))
     if ($SkipApt -or $env:SKIP_APT -eq "1") { $envArgs += "SKIP_APT=1" }
     if ($isDryRun)                          { $envArgs += "DRY_RUN=1" }
 
@@ -529,9 +855,29 @@ EOF
         return $runExit
     }
 
-    Write-Ok "Tryton installation finished in WSL distro '$targetDistro'!"
+    Write-Ok "Tryton (+ WSL Node.js & Flutter) installation finished in WSL distro '$targetDistro'!"
+
+    # 7. Install Node.js LTS & Flutter SDK natively on Windows as well
+    if ($installNode) {
+        $winNodeExit = Install-WindowsNodeJs $isDryRun
+        if ($winNodeExit -ne 0) {
+            return $winNodeExit
+        }
+    }
+    if ($installFlutter) {
+        $winFlutterExit = Install-WindowsFlutter $isDryRun
+        if ($winFlutterExit -ne 0) {
+            return $winFlutterExit
+        }
+    }
+
+    Write-Host ""
+    Write-Ok "All installations finished (WSL + Windows)!"
     Write-Host "  View credentials:  wsl -d $targetDistro -- cat ~/tryton/.credentials" -ForegroundColor Gray
     Write-Host "  Start Tryton:      wsl -d $targetDistro -- ~/tryton/start.sh" -ForegroundColor Gray
+    if ($installNode -or $installFlutter) {
+        Write-Host "  Windows Node/Flutter: open a new PowerShell window and run 'node -v' and 'flutter --version'" -ForegroundColor Gray
+    }
     if ($provisionedNewDistro) {
         Write-Host "  Remove test distro later:  wsl --unregister $targetDistro" -ForegroundColor Gray
     }
