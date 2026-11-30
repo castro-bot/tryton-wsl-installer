@@ -41,7 +41,6 @@ param(
     [string]$TrytonAdminPassword = $env:TRYTON_ADMIN_PASSWORD,
     [string]$TrytonLang = $env:TRYTON_LANG,
     [string]$TrytonExtraModules = $env:TRYTON_EXTRA_MODULES,
-    [string]$FlutterDir = $env:FLUTTER_DIR,
     [string]$WindowsNodeDir = $(if ($env:WINDOWS_NODE_DIR) { $env:WINDOWS_NODE_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\nodejs" }),
     # Official docs.flutter.dev/install/manual recommended Windows directory: %USERPROFILE%\develop\flutter
     [string]$WindowsFlutterDir = $(if ($env:WINDOWS_FLUTTER_DIR) { $env:WINDOWS_FLUTTER_DIR } else { Join-Path $env:USERPROFILE "develop\flutter" }),
@@ -816,7 +815,7 @@ function Invoke-TrytonWslMain {
             } else {
                 Write-Info "[DRY-RUN] Would run: wsl.exe --install $imageToInstall --no-launch"
             }
-            Write-Info "[DRY-RUN] Would bootstrap Linux user '$(Resolve-LinuxUsername $LinuxUser)' and run install.sh (Tryton + Node.js + Flutter in WSL)."
+            Write-Info "[DRY-RUN] Would bootstrap Linux user '$(Resolve-LinuxUsername $LinuxUser)' and run install.sh (Tryton in WSL)."
             if ($installNode)    { [void](Install-WindowsNodeJs $true) }
             if ($installFlutter) { [void](Install-WindowsFlutter $true) }
             return 0
@@ -896,9 +895,6 @@ EOF
     if ($TrytonAdminPassword) { $envArgs += "TRYTON_ADMIN_PASSWORD=$TrytonAdminPassword" }
     if ($TrytonLang)          { $envArgs += "TRYTON_LANG=$TrytonLang" }
     if ($TrytonExtraModules)  { $envArgs += "TRYTON_EXTRA_MODULES=$TrytonExtraModules" }
-    if ($FlutterDir)          { $envArgs += "FLUTTER_DIR=$FlutterDir" }
-    $envArgs += ("INSTALL_NODE=" + $(if ($installNode) { "1" } else { "0" }))
-    $envArgs += ("INSTALL_FLUTTER=" + $(if ($installFlutter) { "1" } else { "0" }))
     if ($SkipApt -or $env:SKIP_APT -eq "1") { $envArgs += "SKIP_APT=1" }
     if ($isDryRun)                          { $envArgs += "DRY_RUN=1" }
 
@@ -934,9 +930,9 @@ EOF
         return $runExit
     }
 
-    Write-Ok "Tryton (+ WSL Node.js & Flutter) installation finished in WSL distro '$targetDistro'!"
+    Write-Ok "Tryton installation finished in WSL distro '$targetDistro'!"
 
-    # 7. Install Node.js LTS & Flutter SDK natively on Windows as well
+    # 7. Install Node.js LTS & Flutter SDK on Windows
     if ($installNode) {
         $winNodeExit = Install-WindowsNodeJs $isDryRun
         if ($winNodeExit -ne 0) {

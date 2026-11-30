@@ -36,10 +36,6 @@ PG_USER="${PG_USER:-tryton}"
 PG_DB="${PG_DB:-tryton}"
 PG_PASSWORD="${PG_PASSWORD:-}"
 
-INSTALL_NODE="${INSTALL_NODE:-1}"                     # 1 = install Node.js LTS via nvm in WSL
-INSTALL_FLUTTER="${INSTALL_FLUTTER:-1}"               # 1 = install latest Flutter stable in WSL
-FLUTTER_DIR="${FLUTTER_DIR:-$HOME/develop/flutter}"   # Official docs.flutter.dev/install/manual path
-
 SKIP_APT="${SKIP_APT:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 
@@ -85,9 +81,6 @@ Options:
   --pg-user <user>        PostgreSQL user (default: tryton)
   --pg-db <dbname>        PostgreSQL database name (default: tryton)
   --lang <code>           Optional Tryton language to load (e.g. es)
-  --flutter-dir <path>    Flutter SDK directory (default: ~/develop/flutter)
-  --no-node               Skip Node.js LTS installation
-  --no-flutter            Skip Flutter SDK installation
   --skip-apt              Skip apt-get package installation
   --dry-run               Validate settings and preview steps without modifying system
   -h, --help              Show this help message
@@ -95,8 +88,7 @@ Options:
 Environment variables:
   TRYTON_SERIES, INSTALL_DIR, DATA_DIR, TRYTON_PORT, TRYTON_ADMIN_EMAIL,
   TRYTON_ADMIN_PASSWORD, TRYTON_LANG, TRYTON_EXTRA_MODULES,
-  PG_HOST, PG_PORT, PG_USER, PG_DB, PG_PASSWORD,
-  INSTALL_NODE, INSTALL_FLUTTER, FLUTTER_DIR, SKIP_APT, DRY_RUN
+  PG_HOST, PG_PORT, PG_USER, PG_DB, PG_PASSWORD, SKIP_APT, DRY_RUN
 EOF
 }
 
@@ -112,9 +104,6 @@ parse_args() {
             --pg-user)     PG_USER="$2"; shift 2 ;;
             --pg-db)       PG_DB="$2"; shift 2 ;;
             --lang)        TRYTON_LANG="$2"; shift 2 ;;
-            --flutter-dir) FLUTTER_DIR="$2"; shift 2 ;;
-            --no-node)     INSTALL_NODE=0; shift ;;
-            --no-flutter)  INSTALL_FLUTTER=0; shift ;;
             --skip-apt)    SKIP_APT=1; shift ;;
             --dry-run)     DRY_RUN=1; shift ;;
             -h|--help)     usage; exit 0 ;;
@@ -173,21 +162,6 @@ validate_inputs() {
 
     if [[ -z "$DATA_DIR" || "$DATA_DIR" == "/" || "$DATA_DIR" == *".."* ]]; then
         log_error "Invalid DATA_DIR='$DATA_DIR'."
-        exit 1
-    fi
-
-    if [[ -z "$FLUTTER_DIR" || "$FLUTTER_DIR" == "/" || "$FLUTTER_DIR" == *".."* ]]; then
-        log_error "Invalid FLUTTER_DIR='$FLUTTER_DIR'."
-        exit 1
-    fi
-
-    if [[ "$INSTALL_NODE" != "0" && "$INSTALL_NODE" != "1" ]]; then
-        log_error "Invalid INSTALL_NODE='$INSTALL_NODE'. Expected 0 or 1."
-        exit 1
-    fi
-
-    if [[ "$INSTALL_FLUTTER" != "0" && "$INSTALL_FLUTTER" != "1" ]]; then
-        log_error "Invalid INSTALL_FLUTTER='$INSTALL_FLUTTER'. Expected 0 or 1."
         exit 1
     fi
 
@@ -295,7 +269,6 @@ install_system_packages() {
         ca-certificates
         curl
         git
-        xz-utils
         python3
         python3-venv
         python3-pip
@@ -305,16 +278,10 @@ install_system_packages() {
         libxml2-dev
         libxslt1-dev
         libmagic1
+        nodejs
+        npm
         postgresql-client
     )
-
-    if [[ "$INSTALL_FLUTTER" == "1" ]]; then
-        pkgs+=(zip unzip libglu1-mesa)
-    fi
-
-    if [[ "$INSTALL_NODE" != "1" ]] && ! command -v npm >/dev/null 2>&1; then
-        pkgs+=(nodejs npm)
-    fi
 
     if [[ -z "$PG_HOST" ]]; then
         pkgs+=(postgresql postgresql-contrib)
@@ -686,154 +653,6 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
-# Step 7: Node.js LTS & Flutter SDK in WSL
-# -----------------------------------------------------------------------------
-append_path_if_missing() {
-    local dir="$1"
-    local rc_file
-    local line="export PATH=\"${dir}:\$PATH\""
-    for rc_file in "$HOME/.bashrc" "$HOME/.profile"; do
-        touch "$rc_file"
-        if ! grep -Fq "$dir" "$rc_file" 2>/dev/null; then
-            printf '\n# Added by tryton-wsl-installer\n%s\n' "$line" >> "$rc_file"
-        fi
-    done
-    case ":$PATH:" in
-        *":${dir}:"*) ;;
-        *) export PATH="${dir}:$PATH" ;;
-    esac
-}
-
-install_nodejs_wsl() {
-    if [[ "$INSTALL_NODE" != "1" ]]; then
-        log_info "Skipping Node.js LTS (nvm) installation in WSL (INSTALL_NODE=0)."
-        return
-    fi
-
-    export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-    local nvm_ver="v0.41.0"
-    local latest_nvm
-    latest_nvm="$(curl --proto '=https' --tlsv1.2 -fsSL https://api.github.com/repos/nvm-sh/nvm/releases/latest 2>/dev/null | python3 -c "import sys, json; print(json.load(sys.stdin).get('tag_name', ''))" 2>/dev/null || true)"
-    if [[ "$latest_nvm" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        nvm_ver="$latest_nvm"
-    fi
-    local nvm_url="https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_ver}/install.sh"
-
-    if [[ "$DRY_RUN" == "1" ]]; then
-        curl --proto '=https' --tlsv1.2 -fsSI "$nvm_url" >/dev/null
-        log_ok "[DRY-RUN] Verified official nvm ${nvm_ver} installer (${nvm_url}) is reachable; would run 'nvm install --lts'."
-        return
-    fi
-
-    if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
-        log_info "Installing nvm ${nvm_ver} (official nodejs.org Linux method)..."
-        local tmp_nvm
-        tmp_nvm="$(mktemp /tmp/nvm-install-XXXXXX.sh)"
-        TEMP_FILES+=("$tmp_nvm")
-        curl --proto '=https' --tlsv1.2 -fsSL "$nvm_url" -o "$tmp_nvm"
-        touch "$HOME/.bashrc"
-        PROFILE="$HOME/.bashrc" bash "$tmp_nvm" >/dev/null
-        rm -f -- "$tmp_nvm"
-    else
-        log_info "nvm is already installed at ${NVM_DIR}."
-    fi
-
-    # Ensure ~/.profile also loads nvm for login shells
-    touch "$HOME/.profile"
-    if ! grep -Fq 'NVM_DIR' "$HOME/.profile" 2>/dev/null; then
-        cat >> "$HOME/.profile" <<'EOF'
-
-# Added by tryton-wsl-installer (nvm)
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-EOF
-    fi
-
-    log_info "Installing latest Node.js LTS via nvm..."
-    # nvm.sh uses variables that may be unbound under `set -u`
-    set +u
-    # shellcheck source=/dev/null
-    . "$NVM_DIR/nvm.sh"
-    nvm install --lts
-    nvm alias default 'lts/*' >/dev/null
-    nvm use default >/dev/null
-    set -u
-
-    log_ok "Installed Node.js $(node -v) and npm $(npm -v) via nvm in WSL."
-}
-
-install_flutter_wsl() {
-    if [[ "$INSTALL_FLUTTER" != "1" ]]; then
-        log_info "Skipping Flutter SDK installation in WSL (INSTALL_FLUTTER=0)."
-        return
-    fi
-
-    case "$(uname -m)" in
-        x86_64|amd64) ;;
-        *)
-            log_warn "Official Flutter Linux stable archive only supports x86_64 (found $(uname -m)); skipping Flutter in WSL."
-            return
-            ;;
-    esac
-
-    if [[ -x "$FLUTTER_DIR/bin/flutter" ]]; then
-        git config --global --add safe.directory "$FLUTTER_DIR" 2>/dev/null || true
-        append_path_if_missing "$FLUTTER_DIR/bin"
-        log_ok "Flutter SDK is already installed at ${FLUTTER_DIR}."
-        return
-    fi
-
-    log_info "Resolving latest Flutter stable Linux release..."
-    local flutter_meta flutter_ver flutter_url flutter_sha
-    flutter_meta="$(curl --proto '=https' --tlsv1.2 -fsSL https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json | python3 -c "import sys, json; d=json.load(sys.stdin); h=d['current_release']['stable']; r=[x for x in d['releases'] if x['hash']==h][0]; print(r['version'] + '|' + d['base_url'] + '/' + r['archive'] + '|' + r.get('sha256', ''))")"
-    IFS='|' read -r flutter_ver flutter_url flutter_sha <<< "$flutter_meta"
-
-    if [[ -z "$flutter_ver" || "$flutter_url" != https://storage.googleapis.com/flutter_infra_release/* ]]; then
-        log_error "Could not resolve official Flutter Linux release URL."
-        exit 1
-    fi
-
-    if [[ "$DRY_RUN" == "1" ]]; then
-        curl --proto '=https' --tlsv1.2 -fsSI "$flutter_url" >/dev/null
-        log_ok "[DRY-RUN] Verified Flutter ${flutter_ver} (${flutter_url}) is reachable."
-        return
-    fi
-
-    local tmp_tar actual_sha
-    tmp_tar="$(mktemp /tmp/flutter-XXXXXX.tar.xz)"
-    TEMP_FILES+=("$tmp_tar")
-
-    log_info "Downloading Flutter ${flutter_ver} for Linux (this may take a minute)..."
-    curl --proto '=https' --tlsv1.2 -fsSL "$flutter_url" -o "$tmp_tar"
-
-    if [[ -n "$flutter_sha" ]]; then
-        actual_sha="$(sha256sum "$tmp_tar" | awk '{print $1}')"
-        if [[ "$actual_sha" != "$flutter_sha" ]]; then
-            log_error "SHA-256 verification failed for Flutter Linux archive (expected ${flutter_sha}, got ${actual_sha})."
-            exit 1
-        fi
-    fi
-
-    if tar -tJf "$tmp_tar" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-        log_error "Refusing to extract Flutter archive with unsafe paths."
-        exit 1
-    fi
-
-    log_info "Extracting Flutter SDK to ${FLUTTER_DIR}..."
-    rm -rf "$FLUTTER_DIR"
-    mkdir -p "$FLUTTER_DIR"
-    tar -xJf "$tmp_tar" -C "$FLUTTER_DIR" --strip-components=1
-
-    git config --global --add safe.directory "$FLUTTER_DIR" 2>/dev/null || true
-    append_path_if_missing "$FLUTTER_DIR/bin"
-
-    # Suppress telemetry & warm up Dart SDK non-interactively
-    "$FLUTTER_DIR/bin/flutter" --suppress-analytics config --no-analytics >/dev/null 2>&1 || true
-    "$FLUTTER_DIR/bin/flutter" --suppress-analytics --version >/dev/null 2>&1 || true
-    log_ok "Flutter ${flutter_ver} installed at ${FLUTTER_DIR}."
-}
-
-# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 main() {
@@ -851,16 +670,14 @@ main() {
     fi
 
     install_system_packages
-    install_nodejs_wsl
     resolve_tryton_series
     setup_postgres
     install_tryton_server
     install_tryton_sao
     configure_and_init_tryton
-    install_flutter_wsl
 
     printf '\n'
-    log_ok "Tryton ${RESOLVED_SERIES} (+ Node.js & Flutter) WSL installation complete!"
+    log_ok "Tryton ${RESOLVED_SERIES} installation complete!"
     cat <<EOF
 
 Next steps:
@@ -876,9 +693,6 @@ Next steps:
   4. Connect from Windows PostgreSQL clients (pgAdmin / DBeaver / DataGrip):
        Host: localhost   Port: ${PG_PORT}   Database: ${PG_DB}   User: ${PG_USER}
        (Password is stored in ${INSTALL_DIR}/.credentials)
-
-  5. In a new WSL shell (or after 'source ~/.bashrc'), verify Node.js & Flutter:
-       node -v && npm -v && flutter --version
 EOF
 }
 
