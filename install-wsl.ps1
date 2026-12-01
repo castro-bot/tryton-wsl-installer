@@ -846,7 +846,7 @@ function Invoke-TrytonWslMain {
 
         $bootstrapScript = @'
 set -euo pipefail
-TARGET_USER="$1"
+TARGET_USER="__TARGET_USER__"
 if ! id -u "$TARGET_USER" >/dev/null 2>&1; then
     useradd -m -s /bin/bash -G sudo "$TARGET_USER"
 fi
@@ -864,9 +864,10 @@ default=$TARGET_USER
 systemd=true
 EOF
 '@ -replace "`r`n", "`n"
+        $bootstrapScript = $bootstrapScript.Replace('__TARGET_USER__', $effectiveLinuxUser)
 
         $bootB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($bootstrapScript))
-        $bootExit = Invoke-WslStream @("-d", $targetDistro, "-u", "root", "--", "bash", "-c", 'base64 -di | bash -s -- "$1"', "_", $effectiveLinuxUser) $bootB64
+        $bootExit = Invoke-WslStream @("-d", $targetDistro, "-u", "root", "--", "bash", "-c", 'base64 -di | bash -s') $bootB64
         if ($bootExit -ne 0) {
             Write-Err "Failed to bootstrap Linux user '$effectiveLinuxUser' in '$targetDistro' (exit code $bootExit)."
             return $bootExit
