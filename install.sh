@@ -514,25 +514,40 @@ install_tryton_sao() {
     tar -xzf "$tmp_tgz" -C "$sao_dir" --strip-components=1
 
     log_info "Installing tryton-sao frontend dependencies..."
+    # npm >= 7 resolves peer dependencies strictly. Tryton 7.2's grunt-po2json
+    # requires "grunt ~0.4.1" while sao uses "grunt ^1.0", so npm aborts with
+    # ERESOLVE. --legacy-peer-deps restores the npm 6 resolution behaviour.
+    local npm_common=(--no-audit --no-fund --legacy-peer-deps)
+    local bower_log
+    bower_log="$(mktemp /tmp/tryton-sao-bower-XXXXXX.log)"
+    TEMP_FILES+=("$bower_log")
     (
         cd "$sao_dir"
         export GIT_TERMINAL_PROMPT=0
         if [[ -f bower.json ]]; then
             # Tryton <= 7.x uses bower_components
-            npm install --omit=dev --no-audit --no-fund --ignore-scripts --silent
+            npm install --omit=dev --ignore-scripts "${npm_common[@]}"
             if [[ "$(id -u)" -eq 0 ]]; then
-                ./node_modules/.bin/bower install --allow-root --config.interactive=false >/dev/null
+                ./node_modules/.bin/bower install --allow-root --config.interactive=false >"$bower_log" 2>&1 || {
+                    log_error "bower install failed; last 50 lines of ${bower_log}:"
+                    tail -n 50 "$bower_log" >&2
+                    exit 1
+                }
             else
-                ./node_modules/.bin/bower install --config.interactive=false >/dev/null
+                ./node_modules/.bin/bower install --config.interactive=false >"$bower_log" 2>&1 || {
+                    log_error "bower install failed; last 50 lines of ${bower_log}:"
+                    tail -n 50 "$bower_log" >&2
+                    exit 1
+                }
             fi
         else
             # Tryton 8.x+ loads runtime dependencies directly from node_modules
-            npm install --omit=dev --no-audit --no-fund --silent
+            npm install --omit=dev "${npm_common[@]}"
         fi
 
         if [[ ! -f dist/tryton-sao.js ]]; then
             log_info "Building tryton-sao dist assets with grunt..."
-            npm install --no-audit --no-fund --ignore-scripts --silent
+            npm install --ignore-scripts "${npm_common[@]}"
             npx grunt >/dev/null
         fi
     )
