@@ -454,6 +454,14 @@ install_tryton_server() {
     local venv_dir="$INSTALL_DIR/.venv"
     local pip_packages=("trytond==${RESOLVED_SERIES}.*" "psycopg2-binary")
 
+    # Tryton 7.x lacks the backport for issue #14449 (explicit parentheses
+    # around the WHERE clause of EXCLUDE constraints). python-sql >= 1.8
+    # dropped those parentheses, so PostgreSQL rejects constraints such as
+    # ir_model_button's name_model_exclude during trytond-admin --all.
+    if [[ "${RESOLVED_SERIES%%.*}" == "7" ]]; then
+        pip_packages+=("python-sql<1.8")
+    fi
+
     if [[ -n "$TRYTON_EXTRA_MODULES" ]]; then
         local mod
         for mod in $TRYTON_EXTRA_MODULES; do
